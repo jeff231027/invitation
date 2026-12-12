@@ -41,11 +41,26 @@ async function openVillage() {
 
   try {
     const key = await crypto.subtle.importKey("raw", fromBase64Url(shareKey), "AES-GCM", false, ["decrypt"]);
-    const chunks = await Promise.all(Array.from({ length: 9 }, async (_, index) => {
-      const response = await fetch("part-" + (index + 1) + ".bin");
-      if (!response.ok) throw new Error("Incomplete download");
-      return response.arrayBuffer();
-    }));
+    let completed = 0;
+    async function download(index) {
+      for (let attempt = 0; attempt < 3; attempt++) {
+        const controller = new AbortController();
+        const timeout = setTimeout(() => controller.abort(), 20000);
+        try {
+          const response = await fetch("mobile/part-" + (index + 1) + ".bin", {signal:controller.signal});
+          if (!response.ok) throw new Error("Incomplete download");
+          const data = await response.arrayBuffer();
+          completed++;
+          statusText.textContent = completed === 9 ? "正在展开小镇…" : "正在点亮小镇 " + Math.round(completed * 100 / 9) + "%";
+          return data;
+        } catch (error) {
+          if (attempt === 2) throw error;
+        } finally {
+          clearTimeout(timeout);
+        }
+      }
+    }
+    const chunks = await Promise.all(Array.from({length:9}, (_, index) => download(index)));
     const bytes = new Uint8Array(await new Blob(chunks).arrayBuffer());
     const plain = await crypto.subtle.decrypt({ name:"AES-GCM", iv:bytes.subarray(0, 12) }, key, bytes.subarray(12));
     const unpacked = new Blob([plain]).stream().pipeThrough(new DecompressionStream("gzip"));
