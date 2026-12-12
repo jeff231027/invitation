@@ -30,8 +30,8 @@ const enter = document.getElementById("enter");
 const shareKey = location.hash.slice(1);
 const validKey = /^[A-Za-z0-9_-]{43}$/.test(shareKey);
 const chunkSize = 480000;
-const totalBytes = 4317969;
-const pageBytes = 451784;
+const totalBytes = 4318524;
+const pageBytes = 452339;
 const partCount = Math.ceil(totalBytes / chunkSize);
 
 function fromBase64Url(value) {
@@ -45,7 +45,7 @@ async function downloadPart(index) {
     const controller = new AbortController();
     const timeout = setTimeout(() => controller.abort(), 20000);
     try {
-      const response = await fetch("clear-plus/part-" + (index + 1) + ".bin", {signal: controller.signal});
+      const response = await fetch("refined/part-" + (index + 1) + ".bin", {signal: controller.signal});
       if (!response.ok) throw new Error("Incomplete download");
       const part = new Uint8Array(await response.arrayBuffer());
       if (part.length !== expected) throw new Error("Unexpected file length");
@@ -122,7 +122,6 @@ async function start() {
 }
 
 enter.onclick = start;
-listen.onclick = () => start("audio");
 if (!validKey) {
   statusText.textContent = "请扫贺卡上的二维码，或打开收到的完整链接。";
   enter.hidden = true;
