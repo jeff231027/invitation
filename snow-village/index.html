@@ -5,77 +5,144 @@
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
 <meta name="robots" content="noindex,nofollow">
 <meta name="referrer" content="no-referrer">
-<link rel="icon" href="data:,"><title>雪落海屿</title>
+<link rel="icon" href="data:,">
+<title>雪落海屿</title>
 <style>
 html { color-scheme:dark; background:#132139; color:#ffebc9 }
 body { margin:0; min-height:100svh; display:grid; place-items:center; text-align:center; font:1rem/1.55 system-ui,sans-serif }
 main { padding:1.5rem; max-width:24rem }
 h1 { margin:0; font-family:"Songti SC",SimSun,serif; letter-spacing:.22em }
 p { color:#e4d6c1 }
-button { background:#f3dbad; color:#222c3d; border:0; border-radius:.6rem; padding:.7rem 1.2rem; font:inherit; cursor:pointer }
+button { background:#f3dbad; color:#222c3d; border:0; border-radius:.6rem; padding:.7rem 1.2rem; margin:.3rem; font:inherit; cursor:pointer }
+button + button { background:#253b52; color:#ffebc9 }
+audio { display:block; margin:.7rem auto; max-width:100% }
+[hidden] { display:none !important }
 </style>
 </head>
 <body>
 <main>
 <h1>雪落海屿</h1>
-<p id="status" role="status">正在点亮小镇…</p>
-<button id="retry" hidden type="button">重新加载</button>
+<p id="status" role="status">从雪夜出发，走进小镇。</p>
+<button id="enter" type="button">进入小镇</button>
+<button id="listen" type="button">只听音乐</button>
+<audio id="previewTrack" controls preload="metadata" hidden aria-label="圣诞音乐"></audio>
 </main>
 <script>
 "use strict";
 const statusText = document.getElementById("status");
-const retry = document.getElementById("retry");
-retry.onclick = () => location.reload();
+const enter = document.getElementById("enter");
+const listen = document.getElementById("listen");
+const player = document.getElementById("previewTrack");
+const shareKey = location.hash.slice(1);
+const validKey = /^[A-Za-z0-9_-]{43}$/.test(shareKey);
+const chunkSize = 480000;
+const totalBytes = 4318075;
+const pageBytes = 451890;
+const partCount = Math.ceil(totalBytes / chunkSize);
+let assets;
+let trackUrl;
 
 function fromBase64Url(value) {
   const standard = value.replaceAll("-", "+").replaceAll("_", "/");
   return Uint8Array.from(atob(standard), char => char.charCodeAt(0));
 }
 
-async function openVillage() {
-  const shareKey = location.hash.slice(1);
-  if (!/^[A-Za-z0-9_-]{43}$/.test(shareKey)) {
-    statusText.textContent = "请扫贺卡上的二维码，或从消息中打开完整链接。";
-    return;
-  }
-
-  try {
-    const key = await crypto.subtle.importKey("raw", fromBase64Url(shareKey), "AES-GCM", false, ["decrypt"]);
-    let completed = 0;
-    async function download(index) {
-      for (let attempt = 0; attempt < 3; attempt++) {
-        const controller = new AbortController();
-        const timeout = setTimeout(() => controller.abort(), 20000);
-        try {
-          const response = await fetch("touch/part-" + (index + 1) + ".bin", {signal:controller.signal});
-          if (!response.ok) throw new Error("Incomplete download");
-          const data = await response.arrayBuffer();
-          completed++;
-          statusText.textContent = completed === 9 ? "正在展开小镇…" : "正在点亮小镇 " + Math.round(completed * 100 / 9) + "%";
-          return data;
-        } catch (error) {
-          if (attempt === 2) throw error;
-        } finally {
-          clearTimeout(timeout);
-        }
-      }
+async function downloadPart(index) {
+  const expected = Math.min(chunkSize, totalBytes - index * chunkSize);
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), 20000);
+    try {
+      const response = await fetch("stable/part-" + (index + 1) + ".bin", {signal: controller.signal});
+      if (!response.ok) throw new Error("Incomplete download");
+      const part = new Uint8Array(await response.arrayBuffer());
+      if (part.length !== expected) throw new Error("Unexpected file length");
+      return part;
+    } catch (error) {
+      if (attempt === 2) throw error;
+    } finally {
+      clearTimeout(timeout);
     }
-    const chunks = await Promise.all(Array.from({length:9}, (_, index) => download(index)));
-    const bytes = new Uint8Array(await new Blob(chunks).arrayBuffer());
-    const plain = await crypto.subtle.decrypt({ name:"AES-GCM", iv:bytes.subarray(0, 12) }, key, bytes.subarray(12));
-    const unpacked = new Blob([new Uint8Array(plain, 0, 451784)]).stream().pipeThrough(new DecompressionStream("gzip"));
-    const page = await new Response(unpacked).text();
-    const audio = new Blob([new Uint8Array(plain, 451784)], {type:'audio/mpeg'});
-    const track = URL.createObjectURL(audio);
-    document.open();
-    document.write(page.replace('__VILLAGE_SOUND__', track));
-    document.close();
-  } catch (error) {
-    statusText.textContent = error.name === "OperationError" ? "二维码链接不完整，请重新扫描贺卡。" : "小镇暂未加载，请检查网络或在手机浏览器中重试。";
-    retry.hidden = false;
   }
 }
-openVillage();
+
+async function loadAssets() {
+  const key = await crypto.subtle.importKey("raw", fromBase64Url(shareKey), "AES-GCM", false, ["decrypt"]);
+  const bytes = new Uint8Array(totalBytes);
+  let next = 0, completed = 0;
+  const fill = async () => {
+    while (next < partCount) {
+      const index = next++;
+      bytes.set(await downloadPart(index), index * chunkSize);
+      statusText.textContent = "正在下载 " + Math.round(++completed * 100 / partCount) + "%";
+    }
+  };
+  await Promise.all([fill(), fill(), fill()]);
+  statusText.textContent = "正在展开小镇…";
+  return crypto.subtle.decrypt({name: "AES-GCM", iv: bytes.subarray(0, 12)}, key, bytes.subarray(12));
+}
+
+function returnAfterFailure() {
+  const alert = document.createElement("div");
+  alert.setAttribute("role", "alert");
+  alert.style.cssText = "position:fixed;z-index:9999;inset:0;display:grid;place-content:center;gap:1rem;padding:1.5rem;background:#132139;color:#ffebc9;text-align:center";
+  const text = document.createElement("p");
+  text.textContent = "3D 画面已停止。你可以返回入口，或选择只听音乐。";
+  const back = document.createElement("button");
+  back.type = "button";
+  back.textContent = "返回入口";
+  back.onclick = () => location.reload();
+  alert.append(text, back);
+  document.body.append(alert);
+}
+
+async function mountVillage(plain) {
+  const zipped = new Blob([new Uint8Array(plain, 0, pageBytes)]);
+  const stream = zipped.stream().pipeThrough(new DecompressionStream("gzip"));
+  const page = new DOMParser().parseFromString(await new Response(stream).text(), "text/html");
+  const source = page.querySelector('script[type="module"]');
+  if (!source) throw new Error("Scene bundle missing");
+  const module = document.createElement("script");
+  module.type = "module";
+  module.textContent = source.textContent;
+  source.remove();
+  page.getElementById("song").src = trackUrl;
+  player.pause();
+  window.villageLaunchedFromCard = true;
+  window.addEventListener("village-render-failed", returnAfterFailure, {once: true});
+  document.head.replaceChildren(...page.head.childNodes);
+  document.body.replaceChildren(...page.body.childNodes, module);
+}
+
+async function start(mode) {
+  if (!validKey || enter.disabled) return;
+  enter.disabled = listen.disabled = true;
+  try {
+    if (!assets) assets = loadAssets();
+    const plain = await assets;
+    trackUrl ||= URL.createObjectURL(new Blob([new Uint8Array(plain, pageBytes)], {type:"audio/mpeg"}));
+    if (mode === "village") {
+      await mountVillage(plain);
+      assets = null;
+    } else {
+      player.src = trackUrl;
+      player.hidden = false;
+      statusText.textContent = "音乐已就绪，点播放收听。";
+    }
+  } catch (error) {
+    assets = null;
+    statusText.textContent = error.name === "OperationError" ? "链接无法打开，请重新扫描贺卡。" : "加载暂时失败，请重新点选。";
+  } finally {
+    enter.disabled = listen.disabled = false;
+  }
+}
+
+enter.onclick = () => start("village");
+listen.onclick = () => start("audio");
+if (!validKey) {
+  statusText.textContent = "请扫贺卡上的二维码，或打开收到的完整链接。";
+  enter.hidden = listen.hidden = true;
+}
 </script>
 </body>
 </html>
