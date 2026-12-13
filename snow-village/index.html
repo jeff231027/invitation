@@ -39,19 +39,29 @@ const progress = document.getElementById("progress");
 const readKey = () => location.hash.slice(1).split(/[?&#]/)[0];
 const validKey = () => /^[A-Za-z0-9_-]{43}$/.test(readKey());
 const chunkSize = 490000;
-const totalBytes = 4319503;
-const pageBytes = 453318;
-const partCount = Math.ceil(totalBytes / chunkSize);
-let bytes, current, fresh = false;
-const done = new Set();
+const totalBytes = 453529;
+const musicBytes = 3866185;
+let current, warm, fresh = false;
+function makeJob(length) {
+  return {controllers:new Set(), sizes:Array(Math.ceil(length/chunkSize)).fill(0),
+    bytes:new Uint8Array(length), retries:0, fresh, cancelled:false};
+}
+function cancel(job) {
+  job.cancelled=true;
+  for(const c of job.controllers)c.abort();
+}
+async function decrypt(job) {
+  const key = await crypto.subtle.importKey("raw", fromBase64Url(readKey()), "AES-GCM", false, ["decrypt"]);
+  return crypto.subtle.decrypt({name:"AES-GCM",iv:job.bytes.subarray(0,12)},key,job.bytes.subarray(12));
+}
 
 function fromBase64Url(value) {
   const standard = value.replace(/-/g, "+").replace(/_/g, "/");
   return Uint8Array.from(atob(standard), char => char.charCodeAt(0));
 }
 
-async function downloadPart(index, job) {
-  const expected = Math.min(chunkSize, totalBytes - index * chunkSize);
+async function downloadPart(index, job, url) {
+  const expected = Math.min(chunkSize, job.bytes.length - index * chunkSize);
   for (let attempt = 0; attempt < 3; attempt++) {
     const controller = new AbortController();
     job.controllers.add(controller);
@@ -62,16 +72,18 @@ async function downloadPart(index, job) {
     };
     resetTimeout();
     try {
-      const url = "pocket/part-" + (index + 1) + ".bin";
-      const response = await fetch(url + (attempt || fresh ? "?retry=" + Date.now() : ""), {signal: controller.signal});
+      const reload = attempt || job.fresh;
+      const response = await fetch(url + (reload ? "?retry=" + Date.now() : ""), {
+        signal: controller.signal, cache:reload?"reload":"force-cache"
+      });
       if (!response.ok) throw new Error("Incomplete download");
       const reader = response.body && response.body.getReader ? response.body.getReader() : null;
       let size = 0;
       do {
         const chunk = reader ? await reader.read() : {value:new Uint8Array(await response.arrayBuffer())};
         if (chunk.done) break;
-        if (current !== job || size + chunk.value.length > expected) throw new Error("Invalid chunk");
-        bytes.set(chunk.value, index * chunkSize + size);
+        if (job.cancelled || size + chunk.value.length > expected) throw new Error("Invalid chunk");
+        job.bytes.set(chunk.value, index * chunkSize + size);
         size += chunk.value.length;
         job.sizes[index] = size;
         resetTimeout();
@@ -79,11 +91,11 @@ async function downloadPart(index, job) {
       if (size !== expected) throw new Error("Incomplete part");
       return;
     } catch (error) {
-      if (current !== job || attempt === 2 || navigator.onLine === false) throw error;
+      if (job.cancelled || attempt === 2 || navigator.onLine === false) throw error;
       job.sizes[index] = 0;
       job.retries++;
       await new Promise(resolve => setTimeout(resolve, 500 * (attempt + 1)));
-      if (current !== job) throw error;
+      if (job.cancelled) throw error;
     } finally {
       clearTimeout(timeout);
       job.controllers.delete(controller);
@@ -91,28 +103,46 @@ async function downloadPart(index, job) {
   }
 }
 
-async function loadAssets(job) {
-  const key = await crypto.subtle.importKey("raw", fromBase64Url(readKey()), "AES-GCM", false, ["decrypt"]);
-  if (current !== job) return;
-  if (!bytes) bytes = new Uint8Array(totalBytes);
+function prepareScene() {
+  const job = makeJob(totalBytes);
+  job.ready = downloadPart(0,job,"fold-v1.bin")
+    .then(()=>decrypt(job)).then(unpack)
+    .catch(error=>{job.error=error;});
+  return job;
+}
+
+let loadingMusic = false;
+window.loadCardMusic = async () => {
+  if (loadingMusic) return;
+  loadingMusic = true;
+  const song = document.getElementById("song");
+  const job = makeJob(musicBytes);
   let next = 0;
   const fill = async () => {
-    while (next < partCount) {
+    while (next < job.sizes.length && !job.cancelled) {
       const index = next++;
-      if (done.has(index)) continue;
-      await downloadPart(index, job);
-      if (current !== job) return;
-      done.add(index);
+      await downloadPart(index,job,"music-v1/part-"+(index+1)+".bin");
     }
   };
-  await Promise.all([fill(), fill(), fill()]);
-  if (current !== job) return;
-  clearInterval(job.timer);
-  retry.hidden = true;
-  progress.value = 1;
-  statusText.textContent = "正在展开小镇…";
-  return crypto.subtle.decrypt({name: "AES-GCM", iv: bytes.subarray(0, 12)}, key, bytes.subarray(12));
-}
+  const report = () => song.dispatchEvent(new CustomEvent("track-progress",
+    {detail:Math.min(99,Math.floor(job.sizes.reduce((a,b)=>a+b,0)*100/musicBytes))}));
+  const timer = setInterval(report,350);
+  try {
+    report();
+    await Promise.all([fill(),fill(),fill(),fill()]);
+    const track = await decrypt(job);
+    song.src = URL.createObjectURL(new Blob([track],{type:"audio/mpeg"}));
+    song.dispatchEvent(new Event("track-ready"));
+    delete window.loadCardMusic;
+  } catch {
+    cancel(job);
+    fresh = true;
+    loadingMusic = false;
+    song.dispatchEvent(new Event("track-error"));
+  } finally {
+    clearInterval(timer);
+  }
+};
 
 function returnAfterFailure() {
   const alert = document.createElement("div");
@@ -128,8 +158,8 @@ function returnAfterFailure() {
   document.body.append(alert);
 }
 
-async function mountVillage(plain, trackUrl) {
-  const compressed = new Uint8Array(plain, 0, pageBytes);
+async function unpack(plain) {
+  const compressed = new Uint8Array(plain);
   let html;
   try {
     const stream = new Blob([compressed]).stream().pipeThrough(new DecompressionStream("gzip"));
@@ -137,6 +167,10 @@ async function mountVillage(plain, trackUrl) {
   } catch {
     html = new TextDecoder().decode(inflatePage(compressed));
   }
+  return html;
+}
+
+function mountVillage(html) {
   const page = new DOMParser().parseFromString(html, "text/html");
   const source = page.querySelector('script[type="module"]');
   if (!source) throw new Error("Scene bundle missing");
@@ -144,7 +178,7 @@ async function mountVillage(plain, trackUrl) {
   module.type = "module";
   module.textContent = source.textContent;
   source.remove();
-  page.getElementById("song").src = trackUrl;
+
   window.villageLaunchedFromCard = true;
   window.addEventListener("village-render-failed", returnAfterFailure, {once: true});
   document.head.replaceChildren(...page.head.childNodes);
@@ -158,13 +192,13 @@ async function mountVillage(plain, trackUrl) {
 function stop() {
   if (!current) return;
   clearInterval(current.timer);
-  for (const controller of current.controllers) controller.abort();
+  cancel(current);
   current = null;
 }
 async function start() {
   if (!validKey() || current) return;
-  const job = current = {controllers:new Set(), sizes:Array(partCount).fill(0), retries:0};
-  for (const i of done) job.sizes[i] = Math.min(chunkSize,totalBytes-i*chunkSize);
+  const job = current = warm && !warm.error ? warm : prepareScene();
+  warm = null;
   enter.disabled = true;
   enter.textContent = "正在连接…";
   statusText.textContent = "正在连接小镇…";
@@ -179,22 +213,23 @@ async function start() {
     statusText.textContent = (job.retries ? "网络不稳，正在重试" : ratio ? "正在下载小镇" : "正在连接小镇") + " · " + elapsed + " 秒";
     retry.hidden = elapsed < 5;
   }, 250);
-  let trackUrl;
+
   try {
     if (!window.crypto || !window.crypto.subtle) throw new Error("unsupported");
-    if (navigator.onLine === false) throw new Error("offline");
-    const plain = await loadAssets(job);
-    if (current !== job) return;
-    bytes = null;
-    done.clear();
-    trackUrl = URL.createObjectURL(new Blob([new Uint8Array(plain, pageBytes)], {type:"audio/mpeg"}));
-    await mountVillage(plain, trackUrl);
+    const html = await job.ready;
+    if (job.cancelled) return;
+    if (job.error) throw job.error;
+    clearInterval(job.timer);
+    retry.hidden = true;
+    progress.value = 1;
+    statusText.textContent = "正在展开小镇…";
+    mountVillage(html);
+    current = null;
   } catch (error) {
-    if (current !== job) return;
+    if (job.cancelled) return;
     stop();
     fresh = true;
-    if (trackUrl) URL.revokeObjectURL(trackUrl);
-    if (error.name === "OperationError") done.clear();
+
     statusText.textContent = error.message === "unsupported" ? "请用 Safari 打开完整贺卡链接。" :
       navigator.onLine === false ? "网络已断开，联网后请再试。" :
       error.name === "OperationError" ? "资源校验失败，请重试或重新扫码。" :
@@ -223,6 +258,8 @@ retry.onclick = () => { stop(); fresh = true; retry.hidden = true; start(); };
 function syncKey() {
   if (!enter.isConnected || current) return;
   enter.hidden = !validKey();
+  if (warm) cancel(warm);
+  warm = !enter.hidden && window.crypto && window.crypto.subtle ? prepareScene() : null;
   statusText.textContent = enter.hidden ? "请扫贺卡上的二维码，或打开收到的完整链接。" : "从雪夜出发，走进小镇。";
 }
 window.addEventListener("hashchange", syncKey);
