@@ -30,8 +30,8 @@ const enter = document.getElementById("enter");
 const shareKey = location.hash.slice(1);
 const validKey = /^[A-Za-z0-9_-]{43}$/.test(shareKey);
 const chunkSize = 490000;
-const totalBytes = 4319347;
-const pageBytes = 453162;
+const totalBytes = 4319503;
+const pageBytes = 453318;
 const partCount = Math.ceil(totalBytes / chunkSize);
 
 function fromBase64Url(value) {
@@ -45,7 +45,7 @@ async function downloadPart(index) {
     const controller = new AbortController();
     const timeout = setTimeout(() => controller.abort(), 20000);
     try {
-      const response = await fetch("song-title/part-" + (index + 1) + ".bin", {signal: controller.signal});
+      const response = await fetch("pocket/part-" + (index + 1) + ".bin", {signal: controller.signal});
       if (!response.ok) throw new Error("Incomplete download");
       const part = new Uint8Array(await response.arrayBuffer());
       if (part.length !== expected) throw new Error("Unexpected file length");
